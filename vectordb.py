@@ -5,6 +5,7 @@ import numpy as np
 
 import clustering
 
+DIM = 256          # vector dimension (what embed.py produces)
 DELTA = -1         # partition id reserved for the delta-store: vectors not yet in the index
 TARGET_SIZE = 100  # target number of vectors per partition (the paper's default)
 
@@ -35,12 +36,27 @@ CREATE INDEX IF NOT EXISTS attr_year     ON attributes(year);
 
 def to_matrix(blobs):
     """Vector blobs -> float32 matrix, one vector per row. No parsing: the blob is the array."""
-    return np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(len(blobs), -1)
+    return np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(-1, DIM)
 
 
-def top_k(ids, d, k):
-    """The k smallest distances as [(asset_id, distance), ...], nearest first."""
-    best = np.argpartition(d, k - 1)[:k]
+def ComputeDistance(V, q):
+    """Squared L2 distance from q to every row of V. Both are unit vectors, so it is 2 - 2 * dot."""
+    return 2 - 2 * (V @ q)
+
+
+def FindNearestCentroids(P, q, n):
+    """Ids of the n partitions whose centroids are nearest to q.
+    Centroids are means, not unit vectors, so this needs the full distance formula."""
+    d = clustering.distances(q[None, :], P)[0]
+    return np.argsort(d)[:n].tolist()
+
+
+def top_k(ids, d, K):
+    """The K smallest distances as [(asset_id, distance), ...], nearest first."""
+    K = min(K, len(d))
+    if K == 0:
+        return []
+    best = np.argpartition(d, K - 1)[:K]
     best = best[np.argsort(d[best])]
     return [(ids[i], float(d[i])) for i in best]
 
@@ -51,6 +67,8 @@ class VectorDB:
         self.con.execute("PRAGMA page_size = 16384")  # a 1 KB vector fits inside a B-tree page
         self.con.execute("PRAGMA journal_mode = WAL")
         self.con.executescript(SCHEMA)
+        rows = self.con.execute("SELECT centroid FROM centroids ORDER BY partition_id").fetchall()
+        self.centroids = to_matrix([r[0] for r in rows])  # kept in memory; row i = partition i
 
     # ---- the vector set X of Algorithm 1: len(X), X.sample(s), X.batches() ----
 
@@ -69,6 +87,32 @@ class VectorDB:
         cur = self.con.execute("SELECT asset_id, vector FROM vectors")
         while rows := cur.fetchmany(size):
             yield [r[0] for r in rows], to_matrix([r[1] for r in rows])
+
+    def Scan(self, C):
+        """Read the partitions listed in C from disk: (asset_ids, matrix)."""
+        marks = ",".join("?" * len(C))
+        rows = self.con.execute(
+            f"SELECT asset_id, vector FROM vectors WHERE partition_id IN ({marks})", C).fetchall()
+        return [r[0] for r in rows], to_matrix([r[1] for r in rows])
+
+    # ---- search ----
+
+    def knn(self, q, K):
+        """Exact K nearest neighbours: scan every vector."""
+        ids, d = [], []
+        for batch_ids, V in self.batches():
+            ids += batch_ids
+            d.append(ComputeDistance(V, q))
+        return top_k(ids, np.concatenate(d), K)
+
+    def ann(self, q, K, n):
+        """Input: query vector q, limit K, number of partitions to scan n.
+        Output: the K nearest vectors found and their distances to q."""
+        P = self.centroids                           # cluster centroids form the index
+        C = FindNearestCentroids(P, q, n) + [DELTA]  # n nearest partitions and the delta-store
+        ids, V = self.Scan(C)                        # scan the n + 1 partitions
+        d = ComputeDistance(V, q)                    # every distance in one matrix product
+        return top_k(ids, d, K)                      # keep the K nearest, sorted
 
     # ---- updates ----
 
@@ -94,7 +138,7 @@ class VectorDB:
         self.con.executemany("DELETE FROM vectors WHERE asset_id = ?", ids)
         self.con.executemany("DELETE FROM attributes WHERE asset_id = ?", ids)
 
-    # ---- index ----
+    # ---- index maintenance ----
 
     def build(self, s=4096, n=100, lam=0.1):
         """(Re)build the IVF index: cluster all vectors, store centroids and partition ids."""
@@ -107,13 +151,28 @@ class VectorDB:
             self.con.executemany("UPDATE vectors SET partition_id = ? WHERE asset_id = ?",
                                  [(c, a) for a, c in P.items()])
         self.con.execute("VACUUM")  # rewrite the file so every partition is contiguous on disk
+        self.centroids = C
 
-    # ---- search ----
+    def flush_delta(self):
+        """Move every delta-store vector into the partition with the nearest centroid,
+        and shift that centroid so it stays the mean of its partition (paper section 3.6)."""
+        ids, V = self.Scan([DELTA])
+        if not ids or len(self.centroids) == 0:
+            return
+        C = self.centroids.copy()
+        sizes = [size for (size,) in self.con.execute("SELECT size FROM centroids ORDER BY partition_id")]
+        P = clustering.g(C, V).tolist()  # nearest centroid for every delta vector
+        for x, c in zip(V, P):
+            sizes[c] += 1
+            C[c] += (x - C[c]) / sizes[c]  # running mean
+        with self.con:  # one transaction
+            self.con.executemany("UPDATE vectors SET partition_id = ? WHERE asset_id = ?", zip(P, ids))
+            self.con.executemany("UPDATE centroids SET centroid = ?, size = ? WHERE partition_id = ?",
+                                 [(C[c].tobytes(), sizes[c], c) for c in set(P)])
+        self.centroids = C
 
-    def knn(self, q, k):
-        """Exact K nearest neighbours: scan every vector."""
-        ids, d = [], []
-        for batch_ids, M in self.batches():
-            ids += batch_ids
-            d.append(2 - 2 * (M @ q))  # squared L2 distance between unit vectors
-        return top_k(ids, np.concatenate(d), k)
+    def needs_rebuild(self, growth=1.5):
+        """Index monitor: true once the average partition is `growth` times its size at build.
+        A build makes N // TARGET_SIZE partitions, so that size is TARGET_SIZE."""
+        avg = self.con.execute("SELECT AVG(size) FROM centroids").fetchone()[0]
+        return avg is not None and avg > growth * TARGET_SIZE
