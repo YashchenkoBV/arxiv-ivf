@@ -26,17 +26,17 @@ def g(C, M):
 def cluster(X, t, s, n, lam):
     """Input: vector set X, target cluster size t, mini-batch size s, iterations n,
     penalty strength lam. Output: centroids C, assignment P {asset_id: centroid}."""
-    k = len(X) // t                              # 1: number of clusters
-    C = X.sample(k).copy()                       # 2: each centroid starts at a random x
-    v = np.zeros(k)                              # 3: cluster sizes
-    for i in range(n):                           # 5:
-        M = X.sample(s)                          # 6: s examples picked randomly from X
-        d = NEAREST(C, v, M, lam)                # 4, 7-8: nearest centroid for each x in M
-        for x, c in zip(M, d):                   # 9-10:
-            v[c] += 1                            # 11: per-center count
-            eta = 1 / v[c]                       # 12: per-center learning rate
-            C[c] = (1 - eta) * C[c] + eta * x    # 13: move the centroid towards x
-    P = {}                                       # 14: partition assignments
-    for ids, B in X.batches():                   # 15: for every x in X
-        P.update(zip(ids, g(C, B).tolist()))     # 16: assign the nearest centroid
-    return C, P                                  # 17:
+    k = len(X) // t                              # number of clusters
+    C = X.sample(k).copy()                       # each centroid starts at a random x
+    v = np.zeros(k)                              # cluster sizes
+    for i in range(n):
+        M = X.sample(s)                          # s examples picked randomly from X
+        d = NEAREST(C, v, M, lam)                # nearest centroid for each x in M
+        for x, c in zip(M, d):
+            v[c] += 1                            # per-center count
+            eta = 1 / v[c]                       # per-center learning rate
+            C[c] = (1 - eta) * C[c] + eta * x    # move the centroid towards x
+    P = {}                                       # partition assignments
+    for ids, B in X.batches():                   # for every x in X
+        P.update(zip(ids, g(C, B).tolist()))     # assign the nearest centroid
+    return C, P
