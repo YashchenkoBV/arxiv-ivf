@@ -88,11 +88,16 @@ class VectorDB:
         while rows := cur.fetchmany(size):
             yield [r[0] for r in rows], to_matrix([r[1] for r in rows])
 
-    def Scan(self, C):
-        """Read the partitions listed in C from disk: (asset_ids, matrix)."""
+    def Scan(self, C, where=None, params=()):
+        """Read the partitions listed in C from disk: (asset_ids, matrix).
+        With a filter, each vector is joined to its attributes during the scan and only
+        the vectors that satisfy `where` are returned (paper Figure 2)."""
         marks = ",".join("?" * len(C))
-        rows = self.con.execute(
-            f"SELECT asset_id, vector FROM vectors WHERE partition_id IN ({marks})", C).fetchall()
+        sql = f"SELECT asset_id, vector FROM vectors WHERE partition_id IN ({marks})"
+        if where:  # CROSS JOIN keeps this order: scan the partitions, look up each attribute row
+            sql = (f"SELECT asset_id, vector FROM vectors CROSS JOIN attributes USING (asset_id)"
+                   f" WHERE partition_id IN ({marks}) AND ({where})")
+        rows = self.con.execute(sql, (*C, *params)).fetchall()
         return [r[0] for r in rows], to_matrix([r[1] for r in rows])
 
     # ---- search ----
@@ -105,14 +110,42 @@ class VectorDB:
             d.append(ComputeDistance(V, q))
         return top_k(ids, np.concatenate(d), K)
 
-    def ann(self, q, K, n):
-        """Input: query vector q, limit K, number of partitions to scan n.
-        Output: the K nearest vectors found and their distances to q."""
-        P = self.centroids                           # cluster centroids form the index
-        C = FindNearestCentroids(P, q, n) + [DELTA]  # n nearest partitions and the delta-store
-        ids, V = self.Scan(C)                        # scan the n + 1 partitions
-        d = ComputeDistance(V, q)                    # every distance in one matrix product
-        return top_k(ids, d, K)                      # keep the K nearest, sorted
+    def ann(self, q, K, n, where=None, params=()):
+        """Paper Algorithm 2. Input: query vector q, limit K, number of partitions to scan n.
+        Output: the K nearest vectors found and their distances to q.
+        With `where` this is the post-filtering plan: the filter is applied inside the scan."""
+        P = self.centroids  # 1: cluster centroids form the index
+        C = FindNearestCentroids(P, q, n) + [DELTA]  # 3: n nearest partitions and the delta-store
+        ids, V = self.Scan(C, where, params)  # 4-5: scan the n + 1 partitions
+        d = ComputeDistance(V, q)  # 6: every distance in one matrix product
+        return top_k(ids, d, K)  # 2, 7-11: keep the K nearest, sorted
+
+    def prefilter(self, q, K, where, params=()):
+        """Pre-filtering plan (paper 3.5): take every asset that satisfies the filter, fetch
+        its vector, search them exactly. 100% recall; cost grows with the number of matches."""
+        rows = self.con.execute(
+            f"SELECT asset_id, vector FROM attributes CROSS JOIN vectors USING (asset_id)"
+            f" WHERE {where}", params).fetchall()
+        ids, V = [r[0] for r in rows], to_matrix([r[1] for r in rows])
+        return top_k(ids, ComputeDistance(V, q), K)
+
+    def choose_plan(self, n, where, params=()):
+        """Query optimizer (paper 3.5.1): pre-filter if F_filters < F_IVF, else post-filter.
+        F_IVF = n * p / |R| is the share of vectors the index would scan (eq. 2) and
+        F_filters = matches / |R| is the share that passes the filter (eq. 3).
+        |R| is on both sides, so the counts are compared directly."""
+        scanned = n * TARGET_SIZE  # n * p
+        matches = self.con.execute(  # exact count, but it stops counting at `scanned`
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM attributes WHERE {where} LIMIT ?)",
+            (*params, scanned)).fetchone()[0]
+        return "pre-filter" if matches < scanned else "post-filter"
+
+    def search(self, q, K, n, where=None, params=()):
+        """Hybrid search: the K nearest neighbours of q among the assets whose attributes
+        satisfy the SQL condition `where`, e.g. where="category = ? AND year >= ?"."""
+        if where and self.choose_plan(n, where, params) == "pre-filter":
+            return self.prefilter(q, K, where, params)
+        return self.ann(q, K, n, where, params)
 
     # ---- updates ----
 

@@ -13,22 +13,32 @@ from vectordb import TARGET_SIZE, FindNearestCentroids, VectorDB, to_matrix
 K = 10                                # recall@10
 LAMS = (0, 0.1, 0.3, 1)               # balance penalties to compare (0 = plain k-means)
 NS = (1, 2, 5, 10, 20, 50, 100, 200)  # numbers of partitions to scan
-LAM = 0.1                             # penalty of the real index: choose it from `recall`
-N = 20                                # partitions scanned in `updates` and `memory`: choose it from `recall`
+LAM = 0.3                             # penalty of the real index, chosen from `recall`
+N = 50                                # partitions scanned in `hybrid`, `updates`, `memory`, chosen from `recall`
+FILTERS = (                           # (where, params) for `hybrid`, from common to rare
+    ("year >= ?", (2024,)),
+    ("category = ?", ("cs.CV",)),
+    ("year <= ?", (2010,)),
+    ("category = ?", ("cs.DB",)),
+    ("year <= ?", (2005,)),
+    ("(category = ? OR category = ?) AND year <= ?", ("cs.CV", "cs.LG", 2012)),
+)
 db = VectorDB("data/arxiv.db")
 Q = np.load("data/queries.npy")       # the 1,000 held-out papers, embedded
 
 
-def ground_truth(vdb, queries):
-    """Exact top-K ids of every query, by brute force over all vectors held in memory."""
-    rows = vdb.con.execute("SELECT asset_id, vector FROM vectors").fetchall()
+def ground_truth(vdb, queries, where="1", params=()):
+    """Exact top-K ids of every query among the vectors that satisfy `where` (default: all),
+    by brute force over those vectors held in memory."""
+    rows = vdb.con.execute("SELECT asset_id, vector FROM vectors JOIN attributes USING (asset_id)"
+                           f" WHERE {where}", params).fetchall()
     ids, M = np.array([r[0] for r in rows]), to_matrix([r[1] for r in rows])
-    return np.array([ids[np.argsort(-(M @ q))[:K]] for q in queries])  # largest dot = nearest
+    return [ids[np.argsort(-(M @ q))[:K]] for q in queries]  # largest dot = nearest
 
 
 def recall(results, truth):
     """Mean share of the true top-K ids that a search returned."""
-    return np.mean([len({a for a, _ in r} & set(t)) / K for r, t in zip(results, truth)])
+    return np.mean([len({a for a, _ in r} & set(t)) / len(t) for r, t in zip(results, truth)])
 
 
 def measure(vdb, queries, truth, n):
@@ -105,6 +115,24 @@ def recall_curve():
     db.build(lam=LAM)
 
 
+def hybrid():
+    """Filtered search (paper section 3.5): for every filter in FILTERS, the plan the
+    optimizer picks at n = N, then recall@10 and latency of BOTH plans."""
+    queries = Q[:100]
+    print(f"n = {N}, {len(queries)} queries, each cell is recall@10 / ms per query")
+    print(f"{'filter':56} matches  optimizer    pre-filter      post-filter")
+    for where, params in FILTERS:
+        truth = ground_truth(db, queries, where, params)
+        matches = db.con.execute(f"SELECT COUNT(*) FROM attributes WHERE {where}", params).fetchone()[0]
+        line = f"{where.replace('?', '{}').format(*params):56} {matches:7,}  {db.choose_plan(N, where, params):11}"
+        for plan in (lambda q: db.prefilter(q, K, where, params), lambda q: db.ann(q, K, N, where, params)):
+            start = time.perf_counter()
+            results = [plan(q) for q in queries]
+            ms = (time.perf_counter() - start) / len(queries) * 1000
+            line += f"  {recall(results, truth):.3f} / {ms:6.2f}"
+        print(line)
+
+
 def updates():
     """Streaming inserts (paper section 4.3.4), on a copy of the database.
     Build the index on 120k vectors, then insert the other 79k in batches of 10k.
@@ -159,4 +187,5 @@ def memory():
         print(f"{name:30} {peak / 1e6:7.1f} MB")
 
 
-{"exact": exact, "build": build, "recall": recall_curve, "updates": updates, "memory": memory}[sys.argv[1]]()
+{"exact": exact, "build": build, "recall": recall_curve, "hybrid": hybrid, "updates": updates,
+ "memory": memory}[sys.argv[1]]()
