@@ -1,6 +1,6 @@
 # arxiv-ivf
 
-Disk-based vector search engine on SQLite (IVF index, hybrid filters, streaming updates), a from-scratch implementation of Apple's MicroNN paper ([Pound et al., arXiv:2504.05573](https://arxiv.org/abs/2504.05573)), demoed on semantic search over 199,000 arXiv abstracts.
+Vector database on SQLite (IVF index, hybrid filters, streaming updates), a from-scratch implementation of Apple's MicroNN paper ([Pound et al., arXiv:2504.05573](https://arxiv.org/abs/2504.05573)), demoed on semantic search over 199,000 arXiv abstracts.
 
 The engine is about 250 lines of Python in `vectordb.py` and `clustering.py`. It uses the standard `sqlite3` module and numpy, and nothing else.
 
